@@ -8,13 +8,15 @@
 #ifdef R2SK_EXCLUSIVE
 #include "exclusive.h"
 #endif
-#include "r2sk/bfloat16_graph.hpp"
-#include "r2sk/primitive_plan.hpp"
-#include "r2sk/workspace_plan.hpp"
 #include <math_constants.h>
+
 #include <functional>
 #include <new>
 #include <utility>
+
+#include "r2sk/bfloat16_graph.hpp"
+#include "r2sk/primitive_plan.hpp"
+#include "r2sk/workspace_plan.hpp"
 
 namespace r2sk {
 void cuda_check(cudaError_t e, const char* op) {

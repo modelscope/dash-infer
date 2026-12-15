@@ -9,6 +9,17 @@ permissions:
 
 jobs:
   r2sk-gpu:
+    name: R2S-K GPU correctness (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: combined
+            exclusive: "OFF"
+          - variant: exclusive
+            exclusive: "ON"
+    env:
+      AS_R2SK_EXCLUSIVE: ${{ matrix.exclusive }}
     runs-on: [self-hosted, Linux, X64, gpu]
     container:
       image: docker.cnb.cool/thinksrc/dashinfer/dev-ubi8-cu124:latest
@@ -33,6 +44,10 @@ jobs:
           export AS_BUILD_PACKAGE=OFF
           bash scripts/release/cpp_build_cuda.sh
           # Executing directly makes a no-device return of 77 fail this job.
-          build/bin/cpp_r2sk_sampling_test
-          build/bin/cpp_r2sk_sampling_test --graph-test
+          if [[ "$AS_R2SK_EXCLUSIVE" == "ON" ]]; then
+            build/bin/cpp_r2sk_exclusive_test
+          else
+            build/bin/cpp_r2sk_sampling_test
+            build/bin/cpp_r2sk_sampling_test --graph-test
+          fi
           build/bin/cpp_r2sk_decode_graph_test
