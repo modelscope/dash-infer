@@ -145,16 +145,31 @@ AsStatus GenerateOp::Init(const OperatorProto& op_proto,
 
       const CUDAContext* cuda_ctx = static_cast<const CUDAContext*>(ctx_);
 #ifdef ENABLE_R2SK_SAMPLING
+#ifdef R2SK_EXCLUSIVE
+      const char* enable_r2sk = "1";
+#else
       const char* enable_r2sk = std::getenv("AS_ENABLE_R2SK_SAMPLING");
-      if (dtype_ == DataType::BFLOAT16 && enable_r2sk &&
-          std::strcmp(enable_r2sk, "1") == 0) {
-        // The BF16 sampling experiment targets Ampere and newer devices.
+#endif
+      const bool bf16 = dtype_ == DataType::BFLOAT16;
+#ifdef R2SK_EXCLUSIVE
+      const bool eligible_dtype =
+          bf16 || dtype_ == DataType::FLOAT16 || dtype_ == DataType::FLOAT32;
+#else
+      const bool eligible_dtype = bf16;
+#endif
+      if (eligible_dtype && enable_r2sk && std::strcmp(enable_r2sk, "1") == 0) {
         int device = cuda_ctx->GetDeviceId();
         int major = 0;
         AS_CHECK_CUDA(cudaDeviceGetAttribute(
             &major, cudaDevAttrComputeCapabilityMajor, device));
         if (major >= 8) {
-          r2sk_sampling_ = std::make_shared<cuda::R2skSampling>(device);
+          const auto format = bf16 ? r2sk::SelectorFormat::bf16
+                              : dtype_ == DataType::FLOAT16
+                                  ? r2sk::SelectorFormat::fp16
+                                  : r2sk::SelectorFormat::fp32;
+          const bool wide_first_sort = !bf16;
+          r2sk_sampling_ = std::make_shared<cuda::R2skSampling>(
+              device, r2sk::WinnerSort::overlap, true, format, wide_first_sort);
           const char* graph = std::getenv("AS_ENABLE_R2SK_DECODE_GRAPH");
           if (graph && std::strcmp(graph, "1") == 0) {
             r2sk_decode_graph_ =
@@ -430,12 +445,21 @@ AsStatus GenerateOp::Reshape(RuntimeContext* runtime_ctx) {
         // workspace: gpu radix top-k
         /// NOTE: with warm-up, we had better always set top-k workspace
         // if (max_k_ > 0) {
+#ifdef R2SK_EXCLUSIVE
+        const int rank =
+            std::max(run_topk ? max_k_ : 1,
+                     need_logprobs_ ? ctx_->GetMaxTopLogprobs() : 1);
+        size_t topk_ws_bytes = cuda::ExclusiveBytes(
+            SelectionFormat(dtype_), max_batch, vocab_size_, rank);
+        if (!topk_ws_bytes) return AsStatus::ALLSPARK_PARAM_ERROR;
+#else
         size_t topk_ws_bytes;
         DispatchCUDA(dtype_, [&]<typename T>() {
           // set workspace with max batch max length
           cuda::TopKRadixGetWorkspaceSize<T>(&topk_ws_bytes, max_batch,
                                              vocab_size_);
         });
+#endif
 #ifdef ENABLE_R2SK_SAMPLING
         if (r2sk_sampling_) {
           try {
@@ -478,20 +502,35 @@ AsStatus GenerateOp::Reshape(RuntimeContext* runtime_ctx) {
       }
 #endif  // ENABLE_CUDA
 
+#ifdef R2SK_EXCLUSIVE
+      // Align scores and row-local int32 indices even for odd vocabularies.
+      total_ws_bytes = (total_ws_bytes + 255) & ~size_t{255};
+      const int64_t items = int64_t(max_batch) * vocab_size_;
+      const int64_t score_bytes =
+          (items * SizeofType(dtype_) + 3) & ~int64_t{3};
+      const int64_t final_ws_bytes =
+          total_ws_bytes + 2 * score_bytes + items * sizeof(int);
+#else
       int64_t final_ws_bytes =
           total_ws_bytes +
           (int64_t)(max_batch * vocab_size_) *
               (SizeofType(dtype_) + SizeofType(DataType::INT32) +
                SizeofType(dtype_));
+#endif
       AS_CHECK_STATUS(
           tensor_map_->at("workspace")
               ->SetShape(Shape{static_cast<dim_t>(final_ws_bytes)}));
       topk_value_ptr_ =
           (char*)tensor_map_->at("workspace")->GetDataPtr() + total_ws_bytes;
+#ifdef R2SK_EXCLUSIVE
+      topk_indice_ptr_ = (char*)topk_value_ptr_ + score_bytes;
+      topp_value_ptr_ = (char*)topk_indice_ptr_ + items * sizeof(int);
+#else
       topk_indice_ptr_ =
           (char*)topk_value_ptr_ + max_batch * vocab_size_ * SizeofType(dtype_);
       topp_value_ptr_ = (char*)topk_indice_ptr_ +
                         max_batch * vocab_size_ * SizeofType(DataType::INT32);
+#endif
       // LOG(INFO) << "total_ws_bytes = " << total_ws_bytes;
       // alloc for logprobs_
       if (need_logprobs_) {
@@ -642,7 +681,10 @@ AsStatus GenerateOp::RunSample(RuntimeContext* runtime_ctx) {
              static_cast<float*>(topp_list_->GetDataPtr()),
              static_cast<float*>(temperature_list_->GetDataPtr()), ws_ptr,
              scores - scratch, ws_bytes, cuda_ctx->GetHiednnHandle(),
-             cuda_ctx->GetStream(), batch_size_, vocab_size_, max_k_});
+             cuda_ctx->GetStream(), batch_size_, vocab_size_, max_k_,
+             dtype_ == DataType::FLOAT32   ? r2sk::SelectorFormat::fp32
+             : dtype_ == DataType::FLOAT16 ? r2sk::SelectorFormat::fp16
+                                           : r2sk::SelectorFormat::bf16});
       } catch (const std::exception& error) {
         LOG(ERROR) << "Failed to prepare decode graph: " << error.what();
         return AsStatus::ALLSPARK_RUNTIME_ERROR;

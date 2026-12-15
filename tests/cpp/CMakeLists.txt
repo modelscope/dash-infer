@@ -117,7 +117,18 @@ add_test(NAME cpp_interface_test
 add_test(NAME cpp_operator_test
          COMMAND ${CMAKE_BINARY_DIR}/bin/cpp_operator_test)
 add_test(NAME cpp_model_test COMMAND ${CMAKE_BINARY_DIR}/bin/cpp_model_test)
-if (ENABLE_R2SK_SAMPLING)
+if (R2SK_EXCLUSIVE OR R2SK_CONTROL_TEST)
+  add_executable(cpp_r2sk_exclusive_test kernel/cuda_r2sk_exclusive_test.cpp)
+  set_target_properties(cpp_r2sk_exclusive_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  target_link_libraries(cpp_r2sk_exclusive_test PRIVATE allspark_kernel
+    ${AS_CUDA_CUDART} ${AS_CUDA_CUBLAS} ${HIEDNN_LIBRARY}
+    CONAN_PKG::glog CONAN_PKG::protobuf)
+  add_dependencies(cpp_r2sk_exclusive_test protobuf_target project_hiednn)
+  add_test(NAME cpp_r2sk_exclusive_test COMMAND cpp_r2sk_exclusive_test)
+  set_tests_properties(cpp_r2sk_exclusive_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+if (ENABLE_R2SK_SAMPLING AND NOT R2SK_EXCLUSIVE)
   add_executable(cpp_r2sk_sampling_test kernel/cuda_r2sk_sampling_test.cpp)
   set_target_properties(cpp_r2sk_sampling_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -129,6 +140,8 @@ if (ENABLE_R2SK_SAMPLING)
   set_tests_properties(cpp_r2sk_sampling_test PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME cpp_r2sk_graph_test COMMAND cpp_r2sk_sampling_test --graph-test)
   set_tests_properties(cpp_r2sk_graph_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+if (ENABLE_R2SK_SAMPLING)
   add_executable(cpp_r2sk_decode_graph_test kernel/cuda_r2sk_decode_graph_test.cu)
   set_target_properties(cpp_r2sk_decode_graph_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

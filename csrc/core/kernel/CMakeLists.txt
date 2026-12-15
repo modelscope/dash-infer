@@ -108,7 +108,6 @@ if (ENABLE_CUDA)
       cuda/span_attention_quant/*.cu
       cuda/span_attention_v2/*.cu
       cuda/strided_softmax/*.cu
-      cuda/topk_radix/*.cu
       cuda/topp/*.cu
       cuda/trivial_mha/*.cu
       cuda/utils/*.cu
@@ -119,6 +118,12 @@ if (ENABLE_CUDA)
       file(GLOB_RECURSE CUDA_MOE_SRC cuda/moe/*.cu)
 
     list(APPEND KERNEL_SRC ${CUDA_COMMON_KERNEL_SRC} ${CUDA_XFORMER_SRC} ${CUDA_MOE_SRC})
+    if (R2SK_EXCLUSIVE)
+        list(APPEND KERNEL_SRC cuda/topk_r2sk/exclusive.cu)
+    else()
+        file(GLOB RADIK_SRC cuda/topk_radix/*.cu)
+        list(APPEND KERNEL_SRC ${RADIK_SRC})
+    endif()
     if (ENABLE_R2SK_SAMPLING)
         list(APPEND KERNEL_SRC cuda/topk_r2sk/r2sk.cu cuda/topk_r2sk/sampling.cu
             cuda/topk_r2sk/decode_graph.cu)

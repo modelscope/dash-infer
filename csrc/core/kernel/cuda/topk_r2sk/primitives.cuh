@@ -30,7 +30,8 @@ __device__ FourValues load_four(const Value* input) {
 }
 
 template <int BINS, int THREADS, bool BATCHED = false, class Value = float,
-          bool GRAPH_BF16 = false, bool CHECK_NONFINITE = false>
+          bool FIXED_SCHEDULE = false, bool CHECK_NONFINITE = false,
+          uint32_t GRAPH_INFINITY = 0x7f800000u>
 __global__ void __launch_bounds__(THREADS)
     count_packed(ValueView<Value> src, uint32_t n, int pass, uint32_t* hist,
                  const KernelJobT<Value>* jobs = nullptr,
@@ -44,7 +45,7 @@ __global__ void __launch_bounds__(THREADS)
     hist = job.hist;
     scale_unsafe = job.scale_unsafe;
   }
-  if constexpr (GRAPH_BF16) {
+  if constexpr (FIXED_SCHEDULE) {
     if (uint64_t(blockIdx.x) * THREADS * 4 >= n) return;
   }
   __shared__ uint32_t local[BINS];
@@ -57,11 +58,11 @@ __global__ void __launch_bounds__(THREADS)
   auto update = [&](float value) {
     float key_value = shifted ? shift_value(value, reference) : value;
     uint32_t bin = digit(key_value, pass);
-    if constexpr (GRAPH_BF16 && BINS == 16) bin >>= 8;
+    if constexpr (FIXED_SCHEDULE && BINS == 16) bin >>= 8;
     atomicAdd(local + bin, 1u);
-    if constexpr (GRAPH_BF16) {
+    if constexpr (FIXED_SCHEDULE) {
       constexpr uint32_t max_valid =
-          CHECK_NONFINITE ? 0x7f7fffffu : 0x7f800000u;
+          CHECK_NONFINITE ? GRAPH_INFINITY - 1u : GRAPH_INFINITY;
       if (scale_unsafe && (float_bits(value) & 0x7fffffffu) > max_valid)
         unsafe = 1;
     } else if (scale_unsafe &&
@@ -229,7 +230,7 @@ struct GatherCache {
 };
 
 template <bool INDEXED, bool FILTER, bool BUFFERED, bool BATCHED = false,
-          class Value = float, bool GRAPH_BF16 = false>
+          class Value = float, bool FIXED_SCHEDULE = false>
 __global__ void __launch_bounds__(BLOCK)
     gather_packed(ValueView<Value> src, uint32_t n, int pass, uint32_t boundary,
                   ValueBuffer<Value> G, uint32_t gcap, ValueBuffer<Value> E,
@@ -248,7 +249,7 @@ __global__ void __launch_bounds__(BLOCK)
     ecap = job.ecap;
     counters = job.counters;
   }
-  if constexpr (GRAPH_BF16) {
+  if constexpr (FIXED_SCHEDULE) {
     if (uint64_t(blockIdx.x) * BLOCK * 4 >= n) return;
   }
   using Cache = GatherCache<INDEXED, FILTER, BUFFERED, Value>;

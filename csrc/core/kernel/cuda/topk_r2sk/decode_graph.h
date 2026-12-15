@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "r2sk/bfloat16_graph.hpp"
+
 namespace allspark::cuda {
 
 // Post-logits preparation and pre-token-history device buffers for one batch.
@@ -29,6 +31,18 @@ struct DecodeGraphArgs {
   int batch;
   int vocabulary;
   int k;
+  r2sk::SelectorFormat format = r2sk::SelectorFormat::bf16;
+};
+
+#ifdef R2SK_EXCLUSIVE
+// For a caller already capturing a larger graph. All bindings, the HIE
+// handle and optional worker resources must live through the last replay.
+bool EnqueueDecodeSampling(const DecodeGraphArgs& args,
+                           r2sk::SelectorFork fork = {});
+#endif
+
+struct DecodeGraphStats {
+  uint64_t hits = 0, captures = 0, evictions = 0;
 };
 
 class R2skDecodeGraph {
@@ -36,13 +50,14 @@ class R2skDecodeGraph {
   explicit R2skDecodeGraph(int device);
   ~R2skDecodeGraph();
 
-  // Enqueue a finite-input check before the caller's existing synchronization.
+  // Validate bindings before the caller's existing synchronization.
   // Returns false for unsupported shapes, leaving the caller's buffers intact.
   bool Prepare(const DecodeGraphArgs& args);
 
-  // Call only after synchronization of Prepare. Nonfinite input falls back
-  // before any sampling outputs or RNG states are touched.
+  // In mixed builds the first histogram runs in Prepare to preserve the
+  // native fallback. Exclusive builds capture the complete sampler.
   bool LaunchPrepared();
+  DecodeGraphStats Stats() const;
 
  private:
   struct State;

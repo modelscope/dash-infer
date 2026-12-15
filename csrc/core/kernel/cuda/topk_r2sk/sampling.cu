@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "sampling.h"
-
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -9,12 +7,18 @@
 
 #include "r2sk/bfloat16_graph.hpp"
 #include "r2sk/cuda.hpp"
+#include "sampling.h"
 
 namespace allspark::cuda {
 
 struct R2skSampling::State {
-  explicit State(int device_id)
+  State(int device_id, r2sk::WinnerSort schedule, bool wide_sort,
+        r2sk::SelectorFormat input_format, bool wide_first)
       : device(device_id),
+        winner_sort(schedule),
+        wide_final_sort(wide_sort),
+        format(input_format),
+        wide_first_sort(wide_first),
         trace(std::getenv("AS_TRACE_R2SK_EAGER") != nullptr) {}
 
   ~State() {
@@ -57,7 +61,7 @@ struct R2skSampling::State {
   }
 
   struct Selection {
-    r2sk::BFloat16GraphShape shape;
+    r2sk::SelectorShape shape;
     void* values;
     int* indices;
     void* arena;
@@ -66,33 +70,43 @@ struct R2skSampling::State {
   };
 
   int device;
+  r2sk::WinnerSort winner_sort;
+  bool wide_final_sort;
+  r2sk::SelectorFormat format;
+  bool wide_first_sort;
   bool trace;
   int batch = 0;
   int vocabulary = 0;
   size_t bytes = 0;
   uint32_t* nonfinite = nullptr;
-  r2sk::BFloat16GraphFork fork;
+  r2sk::SelectorFork fork;
   cudaEvent_t complete = nullptr;
   cudaStream_t last_stream = nullptr;
   bool pending = false;
   Selection prepared{};
 };
 
-R2skSampling::R2skSampling(int device)
-    : state_(std::make_unique<State>(device)) {}
+R2skSampling::R2skSampling(int device, r2sk::WinnerSort schedule,
+                           bool wide_final_sort, r2sk::SelectorFormat format,
+                           bool wide_first_sort)
+    : state_(std::make_unique<State>(device, schedule, wide_final_sort, format,
+                                     wide_first_sort)) {}
 R2skSampling::~R2skSampling() = default;
 
 size_t R2skSampling::ReserveBytes(int max_batch, int vocabulary) {
   auto& s = *state_;
   if (s.batch != max_batch || s.vocabulary != vocabulary) {
     Wait();
-    s.bytes =
-        max_batch < 1 || max_batch > 65535 || vocabulary <= 2
-            ? 0
-            : r2sk::bfloat16_graph_bytes({static_cast<uint32_t>(max_batch),
-                                          static_cast<uint32_t>(vocabulary),
-                                          static_cast<uint32_t>(std::min(
-                                              kMaxEagerRank, vocabulary - 1))});
+    s.bytes = 0;
+    if (max_batch >= 1 && max_batch <= 65535 && vocabulary > 2) {
+      r2sk::SelectorShape shape{
+          static_cast<uint32_t>(max_batch), static_cast<uint32_t>(vocabulary),
+          static_cast<uint32_t>(std::min(kMaxEagerRank, vocabulary - 1))};
+      shape.format = s.format;
+      s.bytes = s.format == r2sk::SelectorFormat::fp32
+                    ? r2sk::float32_graph_bytes(shape)
+                    : r2sk::bfloat16_graph_bytes(shape);
+    }
     s.batch = max_batch;
     s.vocabulary = vocabulary;
   }
@@ -130,14 +144,23 @@ bool R2skSampling::Prepare(const void* logits, void* values, int* indices,
 
   if (s.prepared.arena || (s.pending && s.last_stream != stream)) Wait();
   s.Initialize();
-  const r2sk::BFloat16GraphShape shape{static_cast<uint32_t>(batch),
-                                       static_cast<uint32_t>(vocabulary),
-                                       static_cast<uint32_t>(k)};
+  r2sk::SelectorShape shape{static_cast<uint32_t>(batch),
+                            static_cast<uint32_t>(vocabulary),
+                            static_cast<uint32_t>(k)};
+  shape.winner_sort = s.winner_sort;
+  shape.wide_final_sort = s.wide_final_sort;
+  shape.format = s.format;
+  shape.wide_first_sort = s.wide_first_sort;
   // Retain the preparation binding until the stream has completed its flag
   // copy.
   s.prepared = {shape, values, indices, arena, arena_bytes, stream};
-  r2sk::begin_bfloat16_selection(shape, logits, arena, arena_bytes, stream,
-                                 s.nonfinite);
+  if (s.format == r2sk::SelectorFormat::fp32) {
+    r2sk::begin_float32_selection(shape, static_cast<const float*>(logits),
+                                  arena, arena_bytes, stream, s.nonfinite);
+  } else {
+    r2sk::begin_bfloat16_selection(shape, logits, arena, arena_bytes, stream,
+                                   s.nonfinite);
+  }
   return true;
 }
 
@@ -149,9 +172,15 @@ bool R2skSampling::FinishPrepared() {
 
   static_assert(sizeof(int) == sizeof(uint32_t));
   try {
-    r2sk::finish_bfloat16_selection(a.shape, a.values,
-                                    reinterpret_cast<uint32_t*>(a.indices),
-                                    a.arena, a.bytes, a.stream, s.fork);
+    auto* indices = reinterpret_cast<uint32_t*>(a.indices);
+    if (s.format == r2sk::SelectorFormat::fp32) {
+      r2sk::finish_float32_selection(a.shape, static_cast<float*>(a.values),
+                                     indices, a.arena, a.bytes, a.stream,
+                                     s.fork);
+    } else {
+      r2sk::finish_bfloat16_selection(a.shape, a.values, indices, a.arena,
+                                      a.bytes, a.stream, s.fork);
+    }
     r2sk::cuda_check(cudaEventRecord(s.complete, a.stream),
                      "record eager R2S-K completion");
     s.last_stream = a.stream;

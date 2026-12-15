@@ -89,6 +89,8 @@ if [ "${with_platform,,}" == "cuda" ]; then
       -DNCCL_VERSION=${NCCL_VERSION} \
       -DCUDA_VERSION=${cuda_version} \
       -DCMAKE_CUDA_ARCHITECTURES="${cuda_sm}" \
+      -DR2SK_CONTROL_TEST="${AS_R2SK_CONTROL_TEST:-OFF}" \
+      -DR2SK_EXCLUSIVE="${AS_R2SK_EXCLUSIVE:-OFF}" \
       -DENABLE_R2SK_SAMPLING="${AS_BUILD_R2SK_SAMPLING:-OFF}" \
       -DUSE_SYSTEM_NV_LIB=${system_nv_lib} \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
