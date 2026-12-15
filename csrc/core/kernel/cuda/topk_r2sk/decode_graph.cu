@@ -1,57 +1,101 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "decode_graph.h"
-
-#include "core/kernel/cuda/cuda_kernel.h"
-#include "r2sk/bfloat16_graph.hpp"
-#include "r2sk/cuda.hpp"
+#include <cuda_fp16.h>
+#include <glog/logging.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <tuple>
 #include <vector>
 
+#include "common/hie_bfloat16.hpp"
+#include "core/kernel/cuda/sampling_launchers.h"
+#include "decode_graph.h"
+#include "r2sk/bfloat16_graph.hpp"
+#include "r2sk/cuda.hpp"
+#include "sampling.h"
+
 namespace allspark::cuda {
 namespace {
 
-constexpr uint32_t kThreads = 256;
 constexpr int kMaxGraphs = 24;
 
 auto Arguments(const DecodeGraphArgs& a) {
+  // Byte capacities are validated on every call. They do not change kernel
+  // arguments once all fixed-address regions have enough room.
   return std::tie(a.logits, a.scores, a.temp_probs, a.indices, a.tokens,
                   a.rng_states, a.counts, a.top_p, a.temperature, a.scratch,
-                  a.scratch_bytes, a.workspace_bytes, a.hiednn, a.stream,
-                  a.batch, a.vocabulary, a.k);
+                  a.hiednn, a.stream, a.batch, a.vocabulary, a.k, a.format);
 }
 
-r2sk::BFloat16GraphShape Shape(const DecodeGraphArgs& a) {
-  return {static_cast<uint32_t>(a.batch), static_cast<uint32_t>(a.vocabulary),
-          static_cast<uint32_t>(a.k)};
+r2sk::SelectorShape Shape(const DecodeGraphArgs& a) {
+  r2sk::SelectorShape shape{static_cast<uint32_t>(a.batch),
+                            static_cast<uint32_t>(a.vocabulary),
+                            static_cast<uint32_t>(a.k)};
+  shape.format = a.format;
+  shape.wide_first_sort = a.format != r2sk::SelectorFormat::bf16;
+  return shape;
 }
 
-__global__ void FindNonfinite(const uint16_t* logits, uint64_t count,
-                              uint32_t* nonfinite) {
-  int bad = 0;
-  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += uint64_t(gridDim.x) * blockDim.x) {
-    bad |= (logits[i] & 0x7f80u) == 0x7f80u;
+template <class T>
+bool FitsTopP(const DecodeGraphArgs& a) {
+  size_t required;
+  TopPSoftmaxGetWorkspaceSize<T>(&required, a.batch, a.k, true);
+  return a.scratch_bytes >= required;
+}
+
+bool Supported(const DecodeGraphArgs& a) {
+  if (a.batch < 1 || a.batch > 65535 || a.k < 2 ||
+      a.k > R2skSampling::kMaxEagerRank || a.vocabulary <= a.k || !a.scratch ||
+      reinterpret_cast<uintptr_t>(a.scratch) % 256 ||
+      a.workspace_bytes < a.scratch_bytes || !a.logits || !a.scores ||
+      !a.temp_probs || !a.indices || !a.tokens || !a.rng_states || !a.counts ||
+      !a.top_p || !a.temperature || !a.hiednn)
+    return false;
+  switch (a.format) {
+    case r2sk::SelectorFormat::bf16:
+      return a.scratch_bytes >= r2sk::bfloat16_graph_bytes(Shape(a)) &&
+             FitsTopP<hie::bfloat16>(a);
+#ifdef R2SK_EXCLUSIVE
+#ifdef ENABLE_FP16
+    case r2sk::SelectorFormat::fp16:
+      return a.scratch_bytes >= r2sk::bfloat16_graph_bytes(Shape(a)) &&
+             FitsTopP<half>(a);
+#endif
+    case r2sk::SelectorFormat::fp32:
+      return a.scratch_bytes >= r2sk::float32_graph_bytes(Shape(a)) &&
+             FitsTopP<float>(a);
+#endif
+    default:
+      return false;
   }
-  if (__syncthreads_or(bad) && threadIdx.x == 0) atomicOr(nonfinite, 1u);
 }
 
-void Enqueue(const DecodeGraphArgs& a, r2sk::BFloat16GraphFork fork) {
-  using Bf16 = hie::bfloat16;
-  static_assert(sizeof(Bf16) == 2 && sizeof(int) == sizeof(uint32_t));
-  r2sk::enqueue_bfloat16_graph(Shape(a), a.logits, a.scores,
-                               reinterpret_cast<uint32_t*>(a.indices),
-                               a.scratch, a.scratch_bytes, a.stream, fork);
-  auto* scores = static_cast<Bf16*>(a.scores);
-  TopPSoftmaxLauncher(
-      a.counts, scores, a.indices, static_cast<const Bf16*>(scores), a.top_p,
-      a.temperature, static_cast<Bf16*>(a.temp_probs), a.scratch,
-      a.workspace_bytes, a.batch, a.k, true, a.hiednn, a.stream);
+template <class T>
+void Sample(const DecodeGraphArgs& a) {
+  auto* scores = static_cast<T*>(a.scores);
+  TopPSoftmaxLauncher(a.counts, scores, a.indices,
+                      static_cast<const T*>(scores), a.top_p, a.temperature,
+                      static_cast<T*>(a.temp_probs), a.scratch, a.scratch_bytes,
+                      a.batch, a.k, true, a.hiednn, a.stream);
   SampleKernelLauncher(a.tokens, a.rng_states, scores, a.indices, a.batch,
                        a.counts, a.k, a.stream, nullptr);
   r2sk::cuda_check(cudaGetLastError(), "enqueue graph sampler");
+}
+
+void Enqueue(const DecodeGraphArgs& a, r2sk::SelectorFork fork) {
+#ifdef R2SK_EXCLUSIVE
+  r2sk::enqueue_selector_graph(Shape(a), a.logits, a.scores, a.indices,
+                               a.scratch, a.scratch_bytes, a.stream, fork);
+  if (a.format == r2sk::SelectorFormat::fp32) return Sample<float>(a);
+#ifdef ENABLE_FP16
+  if (a.format == r2sk::SelectorFormat::fp16) return Sample<half>(a);
+#endif
+#else
+  r2sk::finish_bfloat16_selection(Shape(a), a.scores,
+                                  reinterpret_cast<uint32_t*>(a.indices),
+                                  a.scratch, a.scratch_bytes, a.stream, fork);
+#endif
+  Sample<hie::bfloat16>(a);
 }
 
 cudaGraphExec_t Capture(const DecodeGraphArgs& a,
@@ -78,6 +122,14 @@ cudaGraphExec_t Capture(const DecodeGraphArgs& a,
 
 }  // namespace
 
+#ifdef R2SK_EXCLUSIVE
+bool EnqueueDecodeSampling(const DecodeGraphArgs& a, r2sk::SelectorFork fork) {
+  if (!Supported(a)) return false;
+  Enqueue(a, fork);
+  return true;
+}
+#endif
+
 struct R2skDecodeGraph::State {
   explicit State(int device_id)
       : device(device_id),
@@ -101,7 +153,7 @@ struct R2skDecodeGraph::State {
   }
 
   void Initialize() {
-    if (flag) return;
+    if (initialized) return;
     r2sk::cuda_check(
         cudaStreamCreateWithFlags(&fork.stream, cudaStreamNonBlocking),
         "create decode graph winner stream");
@@ -113,10 +165,13 @@ struct R2skDecodeGraph::State {
         "create decode graph join event");
     r2sk::cuda_check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming),
                      "create decode graph completion event");
+#ifndef R2SK_EXCLUSIVE
     r2sk::cuda_check(
         cudaMallocHost(reinterpret_cast<void**>(&flag), sizeof(*flag)),
         "allocate decode graph input status");
+#endif
     graphs.reserve(kMaxGraphs);
+    initialized = true;
   }
 
   struct Entry {
@@ -125,6 +180,8 @@ struct R2skDecodeGraph::State {
   };
 
   int device;
+  bool initialized = false;
+  DecodeGraphStats stats;
   bool trace;
   uint32_t* flag = nullptr;
   cudaEvent_t done = nullptr;
@@ -141,29 +198,16 @@ R2skDecodeGraph::~R2skDecodeGraph() = default;
 bool R2skDecodeGraph::Prepare(const DecodeGraphArgs& a) {
   auto& s = *state_;
   s.prepared = {};
-  if (a.batch < 1 || a.batch > 65535 || a.k < 2 || a.k > 256 ||
-      a.vocabulary <= a.k || !a.scratch ||
-      reinterpret_cast<uintptr_t>(a.scratch) % 256 ||
-      a.scratch_bytes < r2sk::bfloat16_graph_bytes(Shape(a))) {
-    return false;
-  }
+  if (!Supported(a)) return false;
   cudaStreamCaptureStatus status;
   r2sk::cuda_check(cudaStreamIsCapturing(a.stream, &status),
                    "query decode sampling stream");
   if (status != cudaStreamCaptureStatusNone) return false;
   s.Initialize();
-  auto* flag = static_cast<uint32_t*>(a.scratch);
-  const uint64_t count = uint64_t(a.batch) * a.vocabulary;
-  const uint32_t blocks =
-      std::min<uint64_t>((count + kThreads - 1) / kThreads, 256);
-  r2sk::cuda_check(cudaMemsetAsync(flag, 0, sizeof(*flag), a.stream),
-                   "reset decode graph input status");
-  FindNonfinite<<<blocks, kThreads, 0, a.stream>>>(
-      static_cast<const uint16_t*>(a.logits), count, flag);
-  r2sk::cuda_check(cudaGetLastError(), "check decode graph logits");
-  r2sk::cuda_check(cudaMemcpyAsync(s.flag, flag, sizeof(*flag),
-                                   cudaMemcpyDeviceToHost, a.stream),
-                   "read decode graph input status");
+#ifndef R2SK_EXCLUSIVE
+  r2sk::begin_bfloat16_selection(Shape(a), a.logits, a.scratch, a.scratch_bytes,
+                                 a.stream, s.flag);
+#endif
   s.prepared = a;
   return true;
 }
@@ -172,18 +216,25 @@ bool R2skDecodeGraph::LaunchPrepared() {
   auto& s = *state_;
   const auto a = s.prepared;
   s.prepared = {};
-  if (!a.logits || *s.flag) return false;
+  if (!a.logits || (s.flag && *s.flag)) return false;
 
   auto entry = std::find_if(
       s.graphs.begin(), s.graphs.end(),
       [&](const auto& e) { return Arguments(e.args) == Arguments(a); });
   const bool cached = entry != s.graphs.end();
-  if (!cached) {
+  if (cached) {
+    ++s.stats.hits;
+    // Keep the most recently used binding last, including exact cache hits.
+    std::rotate(entry, entry + 1, s.graphs.end());
+    entry = s.graphs.end() - 1;
+  } else {
     cudaGraphExec_t executable = Capture(a, s.fork);
+    ++s.stats.captures;
     if (s.graphs.size() == kMaxGraphs) {
-      // Prepare's synchronization also completed previous uses of this cache.
+      // The caller serializes uses of the sampler and its shared scratch.
       cudaGraphExecDestroy(s.graphs.front().exec);
       s.graphs.erase(s.graphs.begin());
+      ++s.stats.evictions;
     }
     s.graphs.push_back({a, executable});
     entry = s.graphs.end() - 1;
@@ -197,9 +248,13 @@ bool R2skDecodeGraph::LaunchPrepared() {
   s.pending = true;
   if (s.trace) {
     LOG(INFO) << "R2SK_DECODE_GRAPH cached=" << cached << " batch=" << a.batch
-              << " k=" << a.k;
+              << " k=" << a.k << " hits=" << s.stats.hits
+              << " captures=" << s.stats.captures
+              << " evictions=" << s.stats.evictions;
   }
   return true;
 }
+
+DecodeGraphStats R2skDecodeGraph::Stats() const { return state_->stats; }
 
 }  // namespace allspark::cuda

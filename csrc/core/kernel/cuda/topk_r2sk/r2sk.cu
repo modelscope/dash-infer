@@ -5,6 +5,9 @@
 // destinations, scalar/packed loads, reusable allocations, and optional carried
 // indices.
 #include "r2sk/cuda.hpp"
+#ifdef R2SK_EXCLUSIVE
+#include "exclusive.h"
+#endif
 #include "r2sk/bfloat16_graph.hpp"
 #include "r2sk/primitive_plan.hpp"
 #include "r2sk/workspace_plan.hpp"
@@ -1465,5 +1468,6 @@ BatchStats topk_batch_bf16(const BFloat16* input, const uint32_t* lengths,
                                    output, indices, options, stream);
 }
 #include "bfloat16_graph.cuh"
+#include "float32_graph.cuh"
 
 }  // namespace r2sk

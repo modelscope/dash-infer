@@ -4,6 +4,9 @@
  */
 
 #include <check_cuda.h>
+#ifdef R2SK_EXCLUSIVE
+#include <core/kernel/cuda/topk_r2sk/exclusive.h>
+#endif
 #include <core/kernel/cuda/sample.h>
 #include <core/kernel/kernel.h>
 #include <cuda/cuda_context.h>
@@ -11,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <random>
@@ -20,6 +24,31 @@
 namespace allspark {
 // uncomment this line if want to enable radix top-k instead of heap topk.
 #define CONFIG_ENABLE_RADIX_TOPK
+#ifdef R2SK_EXCLUSIVE
+inline cuda::R2skFormat SelectionFormat(DataType dtype) {
+  switch (dtype) {
+    case DataType::FLOAT32:
+      return cuda::R2skFormat::FP32;
+    case DataType::FLOAT16:
+      return cuda::R2skFormat::FP16;
+    case DataType::BFLOAT16:
+      return cuda::R2skFormat::BF16;
+    default:
+      throw AsException("Unsupported R2S-K data type");
+  }
+}
+
+// The arena also holds the outputs. Only lend the prefix before scores.
+inline void SelectExclusive(DataType dtype, const void* input, void* scores,
+                            int* ids, int batch, int n, int k, void* workspace,
+                            size_t bytes, cudaStream_t stream) {
+  const auto offset = reinterpret_cast<uintptr_t>(scores) -
+                      reinterpret_cast<uintptr_t>(workspace);
+  if (offset > bytes) throw AsException("Invalid R2S-K arena");
+  AS_CHECK_CUDA(cuda::ExclusiveTopK(SelectionFormat(dtype), input, scores, ids,
+                                    batch, n, k, workspace, offset, stream));
+}
+#endif
 // uncomment this line if want to enable true top-p.
 AsStatus copy_matrix_gpu(DataType dtype, void* in_ptr, void* new_ptr, int M,
                          int N, int lda, int ldb, const DeviceContext* ctx) {
@@ -51,7 +80,12 @@ AsStatus logprobs_gpu(DataType dtype, void* in_logits, int64_t* out_tokens,
     cuda::SelectBatchTokenLogprobLauncher(typed_logprobs, float_token_logprobs,
                                           out_tokens, batch_size, length,
                                           cu_stream);
-#ifdef CONFIG_ENABLE_RADIX_TOPK
+#ifdef R2SK_EXCLUSIVE
+    if (top_logprobs > 0)
+      SelectExclusive(dtype, typed_logprobs, typed_topk_value, topk_indice,
+                      batch_size, length, top_logprobs, ws_ptr, ws_bytes,
+                      cu_stream);
+#elif defined(CONFIG_ENABLE_RADIX_TOPK)
     /* radix-based top-k */
     cuda::TopKRadixKernelLauncher(typed_topk_value, topk_indice, typed_logprobs,
                                   ws_ptr, batch_size, length, top_logprobs,
@@ -64,9 +98,9 @@ AsStatus logprobs_gpu(DataType dtype, void* in_logits, int64_t* out_tokens,
 
     cuda::ToFloatKernelLauncher(float_logprobs, typed_topk_value,
                                 batch_size * top_logprobs, cu_stream);
-    runtime_ctx->logprobs_indice_host.reserve(batch_size * top_logprobs);
-    runtime_ctx->logprobs_value_host.reserve(batch_size * top_logprobs);
-    runtime_ctx->token_logprobs_host.reserve(batch_size);
+    runtime_ctx->logprobs_indice_host.resize(batch_size * top_logprobs);
+    runtime_ctx->logprobs_value_host.resize(batch_size * top_logprobs);
+    runtime_ctx->token_logprobs_host.resize(batch_size);
     cudaMemcpyAsync(runtime_ctx->logprobs_indice_host.data(), topk_indice,
                     batch_size * top_logprobs * sizeof(int),
                     cudaMemcpyDeviceToHost, cu_stream);
@@ -164,9 +198,17 @@ AsStatus gen_sample_gpu(DataType dtype, int64_t* out_tokens, void* topk_value,
       if (max_k != length) {
 #ifdef CONFIG_ENABLE_RADIX_TOPK
         if (!topk_preselected) {
+#ifdef R2SK_EXCLUSIVE
+          SelectExclusive(dtype, typed_in_logits, typed_topk_value, topk_indice,
+                          batch_size, length, max_k, ws_ptr, ws_bytes,
+                          gpu_stream);
+          if (std::getenv("AS_TRACE_R2SK_EAGER"))
+            LOG(INFO) << "R2SK_GENERAL batch=" << batch_size << " k=" << max_k;
+#else
           cuda::TopKRadixKernelLauncher(typed_topk_value, topk_indice,
                                         typed_in_logits, ws_ptr, batch_size,
                                         length, max_k, gpu_stream);
+#endif
         }
 #else
         /* heap-based top-k */

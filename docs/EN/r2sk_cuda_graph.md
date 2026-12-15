@@ -2,6 +2,9 @@
 
 # BF16 R2S-K CUDA Graph experiment
 
+For the exclusive BF16, FP16 and FP32 path see the [exclusive guide](r2sk_exclusive.md).
+The rest of this page describes the combined RadiK and R2S-K build.
+
 This branch adds a selector API for a fixed shape and stable device addresses.
 It uses the same packed histogram and partition primitives as the ordinary
 BF16 path. All route decisions and descriptors stay in device memory and
@@ -27,11 +30,11 @@ Callers omitting the report must ensure there are no NaNs.
 
 Set `AS_ENABLE_R2SK_SAMPLING=1` and `AS_ENABLE_R2SK_DECODE_GRAPH=1` on
 an R2S-K-enabled build. Eligible single-GPU BF16 decode steps using the
-native sampler and `2 <= max_k <= 256` capture the selector, sorted
-top-p/softmax, and token draw together. Prefill, log-probability requests,
+native sampler and `2 <= max_k <= 256` capture the selector after the first histogram,
+sorted top-p/softmax and token draw together. Prefill, log-probability requests,
 the Torch-compatible sampler, and unsupported ranks retain existing dispatch.
-Before capture or replay, `Prepare()` checks the logits on the GPU and
-copies a nonfinite flag to the host. The existing pre-sampling host
+Before capture or replay, `Prepare()` computes the first histogram and
+copies its fused nonfinite flag to the host. The existing pre-sampling host
 synchronization completes that readback.
 
 GenerateOp still updates the device logits, top-p parameters and RNG
